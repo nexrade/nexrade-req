@@ -26,6 +26,8 @@ jobs:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -52,6 +54,8 @@ jobs:
       version: ${{ steps.get_version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -93,11 +97,6 @@ jobs:
     if: |
       github.event_name == 'workflow_dispatch' &&
       github.event.inputs.target == 'testpypi'
-    environment:
-      name: testpypi
-      url: https://test.pypi.org/p/nexrade-req
-    permissions:
-      id-token: write  # Required for OIDC Trusted Publisher
     steps:
       - name: Download dist artifacts
         uses: actions/download-artifact@v4
@@ -109,6 +108,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
+          password: ${{ secrets.TESTPYPI_API_TOKEN }}
 
   # ── 3b. Publish to PyPI (on version tag push) ──────────────────────────────
   publish-pypi:
@@ -118,11 +118,6 @@ jobs:
     if: |
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'pypi')
-    environment:
-      name: pypi
-      url: https://pypi.org/p/nexrade-req
-    permissions:
-      id-token: write  # Required for OIDC Trusted Publisher
     steps:
       - name: Download dist artifacts
         uses: actions/download-artifact@v4
@@ -132,6 +127,8 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
 
   # ── 4. Create GitHub Release with changelog ───────────────────────────────
   github-release:
@@ -139,12 +136,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: publish-pypi
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          token: ${{ secrets.GH_PAT }}
 
       - name: Download dist artifacts
         uses: actions/download-artifact@v4
@@ -153,7 +149,6 @@ jobs:
           path: dist/
 
       - name: Generate release notes
-        id: release_notes
         run: |
           VERSION="${GITHUB_REF_NAME}"
           PREV_TAG=$(git tag --sort=-version:refname | grep "^v" | sed -n '2p')
@@ -183,3 +178,4 @@ jobs:
           files: dist/*
           draft: false
           prerelease: ${{ contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') }}
+          token: ${{ secrets.GH_PAT }}
