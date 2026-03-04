@@ -63,7 +63,7 @@ r = client.get("https://api.binance.com/api/v3/ticker/price", params={"symbol": 
 print(r.json())
 ```
 
-Get your API key at **[nexrade.com](https://nexrade.com)**.
+Get your API key at **[nexrade.com](https://nexrade.com)** or self-host a relay proxy with [nexrade-node](https://github.com/nexrade/nexrade-node).
 
 ---
 
@@ -189,4 +189,5 @@ MIT — see [LICENSE](LICENSE).
 
 | Product | Description |
 |---|---|
-| **nexrade-req** | This library — HTTP client with relay routing |
+| [nexrade-node](https://github.com/nexrade/nexrade-node) | Multi-language relay node server |
+| **nexrade-req** | Python HTTP client with relay routing |
