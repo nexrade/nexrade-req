@@ -195,7 +195,9 @@ class FallbackClient(Client):
 
     @classmethod
     def request(cls, method, url, is_success_func=None, public=True, max_retries=3, **kwargs):
-        instance = cls._create_instance(is_success_func=is_success_func, public=public, max_retries=max_retries, **kwargs)
+        instance = cls._create_instance(
+            is_success_func=is_success_func, public=public, max_retries=max_retries, **kwargs
+        )
 
         if instance.public:
             for attempt in range(instance.max_retries):
