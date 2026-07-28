@@ -1,8 +1,8 @@
-import time
+import functools
 import logging
 import random
 import threading
-from collections import OrderedDict
+import time
 from urllib.parse import quote_plus
 
 import pyureq
@@ -11,118 +11,263 @@ from .exceptions import NexradeException
 
 logger = logging.getLogger("nexrade.req")
 
-# Shared pyureq Session used by all instances.
-_global_client = None
-_client_lock = threading.Lock()
-
-
-def _get_global_client() -> pyureq.Session:
-    """Lazily create and return the process-wide HTTP session."""
-    global _global_client
-    if _global_client is None:
-        with _client_lock:
-            if _global_client is None:
-                _global_client = pyureq.Session()
-    return _global_client
-
-
-# URL cache for _prepare_url (avoids repeated quote_plus + build when same url/params/base)
-_PREPARE_URL_CACHE: OrderedDict = OrderedDict()
-_PREPARE_URL_CACHE_MAXSIZE = 256
-
-# Keys to strip from request kwargs (not supported by pyureq)
-_STRIP_KWARGS = frozenset(("impersonate", "impersonate_os", "http2_only"))
-
 DEFAULT_BASE_URLS = (
     "https://api.nexrade.com",
 )
 
 
-class Client:
-    """Thread-safe HTTP session for Nexrade relay routing."""
+def _backoff(attempt: int) -> float:
+    """Full-jitter exponential backoff (AWS architecture-blog style).
 
-    def __init__(self, api_key=None, is_success_func=None, use_cache=True,
+    `attempt` is 0-indexed: first retry sleeps in [0, 50ms), then doubles,
+    capped at 1s so a chain of failures stays well under typical timeouts.
+    """
+    return random.uniform(0, min(1.0, 0.05 * (2 ** attempt)))
+
+
+# Response signals that mean "nexrade is rate-limiting us — stop funneling
+# through the relay for a while". HTTP 429 is the obvious one; 503 (Service
+# Unavailable) and a soft "X-RateLimit-Remaining: 0" header get the same
+# treatment so we don't hammer a relay that's already over budget.
+_RATE_LIMIT_STATUSES = frozenset({429, 503})
+_RATE_LIMIT_HEADERS = ("X-RateLimit-Remaining", "X-Rate-Limit-Remaining")
+_DEFAULT_RATE_LIMIT_COOLDOWN = 60.0
+
+
+@functools.lru_cache(maxsize=1024)
+def _encode_url_params(url: str, params_tuple: tuple) -> tuple:
+    """LRU-cached URL/param encoding.
+
+    Encoding work is invariant under api_key and base-url rotation, so a
+    module-level cache is safe across Client instances and avoids the
+    quote_plus allocation on hot paths. Cache hit ~50ns, miss ~1-5us.
+    """
+    encoded_url = quote_plus(url)
+    if params_tuple:
+        encoded_params = '&'.join(
+            f'{k}={quote_plus("" if v is None else str(v))}'
+            for k, v in params_tuple
+        )
+    else:
+        encoded_params = ''
+    return encoded_url, encoded_params
+
+
+class Client:
+    """Per-instance HTTP session for Nexrade relay routing.
+
+    Each ``Client`` owns its own ``pyureq.Session`` and therefore its own
+    urllib3 connection pool. That means concurrent threads using *different*
+    Clients never queue for the same pool slot — they each have their own
+    warm socket pool to the upstream exchange. This is the right shape for
+    a 300-thread trading bot: each thread holds one Client, and all 300
+    threads can be in flight without contention.
+
+    Within a single Client, requests are still issued serially per call site,
+    but connection reuse across calls is automatic (urllib3's keep-alive pool).
+    """
+
+    def __init__(self, api_key=None, is_success_func=None,
                  base_urls=(), is_random_base_url=True, endpoint="market-data",
-                 max_retries=1, **kwargs):
-        """Initialize nexrade-req session."""
+                 max_retries=1, timeout=6, auto_mode=False, **kwargs):
+        """Initialize nexrade-req session.
+
+        Parameters
+        ----------
+        api_key : str, optional
+            Nexrade API key. When set, requests are routed through the relay
+            unless ``auto_mode`` has flipped the client into direct mode.
+        auto_mode : bool, default False
+            Smart routing. The client inspects every relay response for
+            rate-limit signals (HTTP 429/503, ``X-RateLimit-Remaining: 0``).
+            When the relay is unhappy it transparently bypasses the relay
+            and goes direct to the upstream exchange for the cooldown window
+            indicated by the relay's ``Retry-After`` header (default 60s),
+            then transparent-flips back to the relay. Saves the per-call
+            quota when the relay is rate-limiting and avoids paying for
+            no-op upstream requests during the cooldown.
+        """
         self.api_key = api_key
         self.is_success_func = is_success_func or self.default_is_success
         self.base_urls = list(base_urls) if base_urls else list(DEFAULT_BASE_URLS)
         self.endpoint = endpoint
         self.is_random_base_url = is_random_base_url
         self.base_url = self.base_urls[0]
-        self.use_cache = use_cache
-        self.timeout = kwargs.get("timeout", 6)
+        self.timeout = timeout
         self.max_retries = max_retries
+        self.auto_mode = auto_mode
+        # Auto-mode routing state. Only consulted when auto_mode=True.
+        self._mode = "relay"
+        self._cooldown_until = 0.0
+        self._state_lock = threading.Lock()
+        # Per-instance pyureq session. Each Client owns its own pool — no
+        # cross-thread queuing, no cross-thread DNS, no cross-thread
+        # handshake tax. close() releases the pool.
+        self._session = pyureq.Session()
 
     def _get_session(self) -> pyureq.Session:
-        """Return the shared global HTTP session."""
-        return _get_global_client()
+        """Return this client's HTTP session."""
+        return self._session
 
     def _prepare_url(self, url, params=None):
-        """Prepare URL with API key if needed. Uses a small cache when same url/params/base."""
+        """Prepare relay URL with the API key. The expensive quote_plus work
+        is LRU-cached; only the base_url rotation + string concat happens
+        per call."""
         if not self.api_key:
             return url
+
+        params_tuple = tuple(sorted((params or {}).items()))
+        encoded_url, encoded_params = _encode_url_params(url, params_tuple)
 
         base_url = random.choice(self.base_urls) if self.is_random_base_url else self.base_urls[0]
         if self.is_random_base_url:
             self.base_url = base_url
 
-        # Cache only when base is deterministic (single base or not random)
-        use_cache = not self.is_random_base_url or len(self.base_urls) <= 1
-        if use_cache:
-            params_tuple = tuple(sorted((params or {}).items()))
-            cache_key = (url, params_tuple, base_url)
-            if cache_key in _PREPARE_URL_CACHE:
-                _PREPARE_URL_CACHE.move_to_end(cache_key)
-                return _PREPARE_URL_CACHE[cache_key]
-
-        encoded_url = quote_plus(url)
         prepared_url = f"{base_url}/{self.endpoint}?api_key={self.api_key}&url={encoded_url}"
-
-        if params:
-            filtered = [(k, v) for k, v in params.items() if v is not None]
-            if filtered:
-                prepared_url = f"{prepared_url}&{'&'.join(f'{k}={quote_plus(str(v))}' for k, v in filtered)}"
-
-        if use_cache:
-            _PREPARE_URL_CACHE[cache_key] = prepared_url
-            _PREPARE_URL_CACHE.move_to_end(cache_key)
-            if len(_PREPARE_URL_CACHE) > _PREPARE_URL_CACHE_MAXSIZE:
-                _PREPARE_URL_CACHE.popitem(last=False)
-
+        if encoded_params:
+            prepared_url = f"{prepared_url}&{encoded_params}"
         return prepared_url
 
     def request(self, method, url, *args, **kwargs):
-        """Make a request using pyureq.Session.
+        """Make a request using this client's pyureq.Session.
 
         pyureq is requests-compatible: proxies, timeout, verify, auth etc.
         are all passed through as-is.
-        """
-        if self.api_key:
-            params = kwargs.pop("params", None)
-        else:
-            params = kwargs.get("params")
-        prepared_url = self._prepare_url(url, params)
 
-        for key in _STRIP_KWARGS:
-            kwargs.pop(key, None)
+        With ``auto_mode=True``, every relay response is inspected for
+        rate-limit signals. A detected limit flips subsequent calls to
+        direct mode until the cooldown elapses.
+        """
+        # Decide routing for this call. Lock-free fast path; expensive path
+        # only when cooldown is genuinely expiring.
+        use_relay = bool(self.api_key)
+        if use_relay and self.auto_mode:
+            self._maybe_exit_cooldown()
+            use_relay = self._mode == "relay"
+
+        if use_relay and self.api_key:
+            params = kwargs.pop("params", None)
+            prepared_url = self._prepare_url(url, params)
+        else:
+            prepared_url = url
+            # params stays in kwargs for pyureq to handle natively
+
         kwargs.setdefault("timeout", self.timeout)
 
         retries_left = self.max_retries
-        last_error = None
+        last_error: Exception | None = None
+        attempt = 0
         while retries_left >= 0:
             try:
                 response = self._get_session().request(method, prepared_url, *args, **kwargs)
                 _ = response.content  # consume body for connection reuse
+
+                if self.auto_mode and self.api_key:
+                    self._learn_from_response(response)
+
                 return response
             except Exception as e:
                 last_error = e
                 retries_left -= 1
                 if retries_left < 0:
                     break
-                time.sleep(0.1)
+                backoff = _backoff(attempt)
+                logger.debug(
+                    "nexrade-req retry %d after %.3fs (err=%r)",
+                    attempt + 1, backoff, e,
+                )
+                time.sleep(backoff)
+                attempt += 1
         raise last_error or NexradeException("Request failed after all retries") from last_error
+
+    # --- auto_mode observability ---
+
+    @property
+    def mode(self) -> str:
+        """Current routing mode. Always ``"relay"`` unless auto_mode has
+        flipped into ``"direct"`` for a cooldown window."""
+        if not self.auto_mode:
+            return "relay"
+        # Fast lock-free read is fine for observability; the next write
+        # triggers a relaxed state change without stale-reading.
+        if self._mode == "direct" and time.monotonic() >= self._cooldown_until:
+            return "relay"
+        return self._mode
+
+    @property
+    def cooldown_remaining(self) -> float:
+        """Seconds left until auto_mode flips back to relay. ``0`` if not
+        currently in direct mode."""
+        if self._mode != "direct":
+            return 0.0
+        return max(0.0, self._cooldown_until - time.monotonic())
+
+    # --- auto_mode internals ---
+
+    def _maybe_exit_cooldown(self):
+        """If the cooldown elapsed, flip back to relay. Lock-free fast path."""
+        if self._mode != "direct":
+            return
+        if time.monotonic() < self._cooldown_until:
+            return
+        with self._state_lock:
+            if self._mode != "direct":
+                return
+            if time.monotonic() < self._cooldown_until:
+                return
+            self._mode = "relay"
+            logger.debug(
+                "nexrade-req auto_mode: cooldown elapsed — switching back to relay"
+            )
+
+    def _learn_from_response(self, response):
+        """Inspect a relay response; on rate-limit signals, enter direct mode."""
+        if not self.auto_mode or self._mode != "relay":
+            return
+
+        # 1. Hard signal: explicit rate-limit HTTP status.
+        if response.status_code in _RATE_LIMIT_STATUSES:
+            cooldown = self._parse_retry_after(response) or _DEFAULT_RATE_LIMIT_COOLDOWN
+            self._enter_direct_mode(cooldown, reason=f"HTTP {response.status_code}")
+            return
+
+        # 2. Soft signal: bucket-empty header on an otherwise-2xx response
+        #    (some relays return 200 with rate-limit metadata).
+        for header in _RATE_LIMIT_HEADERS:
+            value = response.headers.get(header)
+            if value is not None and value.strip() == "0":
+                cooldown = self._parse_retry_after(response) or _DEFAULT_RATE_LIMIT_COOLDOWN
+                self._enter_direct_mode(cooldown, reason=f"{header}=0")
+                return
+
+    @staticmethod
+    def _parse_retry_after(response):
+        """Read ``Retry-After`` as delta-seconds. Returns ``None`` if absent
+        or malformed (caller falls back to default cooldown)."""
+        raw = response.headers.get("Retry-After")
+        if raw is None:
+            return None
+        try:
+            return max(0.0, float(raw.strip()))
+        except (ValueError, AttributeError):
+            return None
+
+    def _enter_direct_mode(self, cooldown_secs, reason):
+        """Flip into direct mode for ``cooldown_secs``. Extend if the incoming
+        cooldown is longer than the one already running (avoids shortening an
+        active cooldown because of an early 429 + later weaker one)."""
+        with self._state_lock:
+            now = time.monotonic()
+            if self._mode == "direct":
+                remaining = max(0.0, self._cooldown_until - now)
+                if cooldown_secs <= remaining:
+                    return
+            self._mode = "direct"
+            self._cooldown_until = now + cooldown_secs
+            logger.debug(
+                "nexrade-req auto_mode: switching to direct (reason=%s); cooldown=%.1fs",
+                reason, cooldown_secs,
+            )
 
     def get(self, url, **kwargs):
         return self.request("GET", url, **kwargs)
@@ -156,8 +301,14 @@ class Client:
         return self._get_session().cookies
 
     def close(self):
-        """No-op for compatibility; uses shared global session."""
-        return None
+        """Close this client's pyureq session and release its connection pool.
+
+        Idempotent. Safe to call multiple times.
+        """
+        try:
+            self._session.close()
+        except Exception:
+            pass
 
     def __enter__(self):
         return self
@@ -166,8 +317,9 @@ class Client:
         self.close()
 
     def __del__(self):
+        # Best-effort cleanup if the user forgot to close().
         try:
-            self.close()
+            self._session.close()
         except Exception:
             pass
 
@@ -177,9 +329,17 @@ class Client:
 
 
 class FallbackClient(Client):
+    """Retries through the relay URL, then makes a final direct attempt on
+    this instance's own pyureq session.
+
+    Per-instance session means each FallbackClient has its own pool —
+    ``FallbackClient.get(url, ...)`` calls create a fresh instance (and
+    therefore a fresh session/pool) each call. Use a manually-instantiated
+    ``FallbackClient(...)`` when you want connection reuse across calls.
+    """
+
     def __init__(self, is_success_func=None, public=True, max_retries=3, **kwargs):
         super().__init__(is_success_func=is_success_func, **kwargs)
-        self.fallback_session = pyureq.Session()
         self.public = public
         self.max_retries = max_retries
 
@@ -194,30 +354,38 @@ class FallbackClient(Client):
         )
 
         if instance.public:
-            for attempt in range(instance.max_retries):
+            relayed_attempts = max(1, instance.max_retries)
+            for attempt in range(relayed_attempts):
                 try:
                     response = super(FallbackClient, instance).request(method, url, **kwargs)
                     if instance.is_success_func(response):
-                        print(f"PASS (attempt {attempt + 1})")
                         return response
-                    else:
-                        print(f"Request failed (attempt {attempt + 1}): Status code {response.status_code}")
+                    logger.debug(
+                        "nexrade-req relayed non-2xx (status=%s, attempt=%d)",
+                        response.status_code, attempt + 1,
+                    )
                 except Exception as e:
-                    print(f"Request exception (attempt {attempt + 1}): {str(e)}")
+                    logger.debug(
+                        "nexrade-req relayed exception (attempt=%d): %r",
+                        attempt + 1, e,
+                    )
+                if attempt < relayed_attempts - 1:
+                    time.sleep(_backoff(attempt))
 
-                if attempt < instance.max_retries - 1:
-                    time.sleep(0.01)
-
-        # All attempts failed or request is not public, try fallback
+        # Final direct attempt on this instance's own pyureq session.
         try:
-            response = instance.fallback_session.request(method, url, **kwargs)
+            direct_kwargs = dict(kwargs)
+            direct_kwargs.pop("params", None)
+            direct_kwargs.setdefault("timeout", instance.timeout)
+            response = instance._get_session().request(method, url, **direct_kwargs)
             if instance.is_success_func(response):
-                print("PASS (fallback)")
                 return response
-            else:
-                print(f"Fallback request failed: Status code {response.status_code}")
+            logger.debug(
+                "nexrade-req fallback non-2xx (status=%s)",
+                response.status_code,
+            )
         except Exception as e:
-            print(f"Fallback request exception: {str(e)}")
+            logger.debug("nexrade-req fallback exception: %r", e)
 
         raise NexradeException("All requests failed, including fallback")
 

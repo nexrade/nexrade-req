@@ -1,49 +1,52 @@
-from .core import Client, FallbackClient
 import threading
 
-_session = None
-_fallback_session = None
-_global_session = None
-_session_lock = threading.Lock()
+from .core import Client, FallbackClient
+
+# Thread-local storage. Each thread gets its own Client instance with its
+# own pyureq.Session. That means 300 threads making concurrent calls from
+# ``req.get(...)`` etc. each have their own independent connection pool,
+# so no thread queues on another thread's pool — they all run in parallel
+# up to upstream's limit.
+#
+# The first call in a thread sets the kwargs for that thread; subsequent
+# calls in the same thread with different kwargs are silently ignored,
+# same as the previous global-singleton behavior, just scoped per-thread.
+_thread_local = threading.local()
 
 
-def get_session(fallback=False, is_success_func=None, public=True, use_cache=False, max_retries=3, **kwargs):
-    global _session, _fallback_session
-    if fallback:
-        if _fallback_session is None:
-            _fallback_session = FallbackClient(
-                is_success_func=is_success_func, public=public, max_retries=max_retries, **kwargs
-            )
-        return _fallback_session
-    else:
-        if _session is None:
-            _session = Client(**kwargs)
-        return _session
+def get_global_session(**kwargs) -> Client:
+    """Get or create a thread-local Client.
+
+    Each thread owns its own Client and pyureq.Session, so concurrent
+    threads do not compete for one shared connection pool. Use this
+    pattern explicitly when you want per-thread isolation:
+
+        thread_local_client = nexrade_req.get_global_session(api_key="...")
+
+    Or just call ``req.get(...)`` etc. — they go through the same
+    thread-local Client.
+    """
+    client = getattr(_thread_local, "client", None)
+    if client is None:
+        client = Client(**kwargs)
+        _thread_local.client = client
+    return client
 
 
-def get_global_session(**kwargs):
-    """Get or create the global session singleton"""
-    global _global_session
-    if _global_session is None:
-        with _session_lock:
-            if _global_session is None:
-                _global_session = Client(**kwargs)
-    return _global_session
-
-
-def request(method, url, fallback=False, is_success_func=None, public=True, use_cache=False, max_retries=3, **kwargs):
-    session = get_session(fallback, is_success_func, public, use_cache, max_retries, **kwargs)
+def request(method, url, **kwargs):
+    """Issue a request via the thread-local Client."""
+    session = get_global_session(**kwargs)
     return session.request(method=method, url=url, **kwargs)
 
 
 def get(url, **kwargs):
-    """GET request with session reuse"""
+    """GET request via the thread-local Client."""
     session = get_global_session(**kwargs)
     return session.get(url, **kwargs)
 
 
 def post(url, data=None, json=None, **kwargs):
-    """POST request with session reuse"""
+    """POST request via the thread-local Client."""
     session = get_global_session(**kwargs)
     return session.post(url, data=data, json=json, **kwargs)
 
@@ -71,3 +74,10 @@ def options(url, **kwargs):
 def patch(url, data=None, **kwargs):
     session = get_global_session(**kwargs)
     return session.patch(url, data=data, **kwargs)
+
+
+__all__ = [
+    "Client", "FallbackClient",
+    "request", "get", "post", "put", "delete", "head", "options", "patch",
+    "get_global_session",
+]

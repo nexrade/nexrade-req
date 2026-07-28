@@ -87,7 +87,7 @@ from nexrade_req import Client
 client = Client(
     api_key="your_key",
     base_urls=["https://your-own-relay.example.com"],
-    endpoint="api/scraper",
+    endpoint="market-data",
     timeout=10,
     max_retries=3,
 )
@@ -139,6 +139,29 @@ req.request(method, url, **kwargs)
 | `max_retries` | `1` | Retry attempts on failure |
 | `timeout` | `6` | Request timeout in seconds |
 | `is_random_base_url` | `True` | Rotate relay nodes randomly |
+| `auto_mode` | `False` | Smart failover — see below |
+
+### Smart auto-mode (relay ⇄ direct failover)
+
+When `auto_mode=True` the client watches every relay response. If the relay
+signals a limit (HTTP `429` / `503`, or `X-RateLimit-Remaining: 0`), the
+client immediately switches to direct-mode — subsequent requests skip the
+relay and go straight to the upstream exchange — for the duration of the
+relay's `Retry-After` header (default 60 s). Once the cooldown elapses,
+the client flips back to relay automatically.
+
+```python
+client = Client(api_key="your_key", auto_mode=True)
+
+r = client.get("https://api.binance.com/api/v3/ticker/price",
+               params={"symbol": "BTCUSDT"})
+
+print(client.mode)              # "relay" or "direct"
+print(client.cooldown_remaining) # seconds left in the current cooldown
+```
+
+This protects you from paying a relay-attempt tax when nexrade is already
+rate-limiting you, and it recovers without any caller intervention.
 
 ### Common request kwargs
 
