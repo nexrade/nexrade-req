@@ -34,13 +34,7 @@ _PREPARE_URL_CACHE_MAXSIZE = 256
 _STRIP_KWARGS = frozenset(("impersonate", "impersonate_os", "http2_only"))
 
 DEFAULT_BASE_URLS = (
-    "https://nexrade-node.pages.dev",
-    "https://nexrade-node-2.pages.dev",
-    "https://nexrade-node-3.pages.dev",
-    "https://nexrade-node-4.pages.dev",
-    "https://nexrade-node-5.pages.dev",
-    "https://nexrade-node-6.pages.dev",
-    "https://nexrade-node-7.pages.dev",
+    "https://api.nexrade.com",
 )
 
 
@@ -48,7 +42,7 @@ class Client:
     """Thread-safe HTTP session for Nexrade relay routing."""
 
     def __init__(self, api_key=None, is_success_func=None, use_cache=True,
-                 base_urls=(), is_random_base_url=True, endpoint="api/scraper",
+                 base_urls=(), is_random_base_url=True, endpoint="market-data",
                  max_retries=1, **kwargs):
         """Initialize nexrade-req session."""
         self.api_key = api_key

@@ -18,12 +18,12 @@ Your bot
    ▼
 nexrade-req  ──(no api_key)──▶  direct request to exchange
    │
-   └──(with api_key)──▶  Nexrade relay node  ──▶  exchange
+   └──(with api_key)──▶  https://api.nexrade.com/market-data ──▶  exchange
                          (rotates IPs, bypasses rate limits)
 ```
 
 - **Without `api_key`**: behaves like a normal fast HTTP client
-- **With `api_key`**: routes through Nexrade's relay network — each request gets a fresh IP, bypassing exchange rate limits
+- **With `api_key`**: routes through `api.nexrade.com/market-data` — each request gets a fresh IP, bypassing exchange rate limits
 
 ---
 
@@ -134,8 +134,8 @@ req.request(method, url, **kwargs)
 | Parameter | Default | Description |
 |---|---|---|
 | `api_key` | `None` | Nexrade API key — enables relay routing |
-| `base_urls` | Nexrade nodes | List of relay node URLs |
-| `endpoint` | `"api/scraper"` | Relay endpoint path |
+| `base_urls` | `("https://api.nexrade.com",)` | List of relay base URLs |
+| `endpoint` | `"market-data"` | Relay endpoint path |
 | `max_retries` | `1` | Retry attempts on failure |
 | `timeout` | `6` | Request timeout in seconds |
 | `is_random_base_url` | `True` | Rotate relay nodes randomly |
