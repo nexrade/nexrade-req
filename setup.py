@@ -5,7 +5,7 @@ with open("README.md", "r", encoding="utf-8") as fh:
 
 setup(
     name="nexrade-req",
-    version="1.0.0",
+    version="1.0.4",
     author="Vuong Phu",
     author_email="vuongphudev@gmail.com",
     description="Fast HTTP client for trading bots — rate-limit bypass via Nexrade relay nodes",
