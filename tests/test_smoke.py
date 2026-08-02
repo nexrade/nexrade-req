@@ -2,7 +2,7 @@ import nexrade_req
 
 
 def test_version():
-    assert nexrade_req.__version__ == "1.0.4"
+    assert nexrade_req.__version__ == "1.0.5"
 
 
 def test_public_api():
