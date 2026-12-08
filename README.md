@@ -8,6 +8,9 @@ Fast Python HTTP client for trading bots — bypasses exchange rate limits by ro
 
 Part of the [Nexrade](https://nexrade.com) ecosystem.
 
+> 🎁 **Gift code: `NXR-NEXRADE-PRO-2027`**
+> Redeem at [nexrade.com/dashboard/billing](https://nexrade.com/dashboard/billing) — see [how to redeem a gift code](https://nexrade.com/blog/how-to-redeem-a-gift-code)
+
 ---
 
 ## How it works
